@@ -770,3 +770,97 @@ fn parallel_builds_of_shared_deps_do_not_deadlock() {
         std::thread::sleep(Duration::from_millis(50));
     }
 }
+
+#[cargo_test]
+fn rustup_toolchain_switch_rebuilds_shared_dependencies() {
+    // A `rustc` that hides which toolchain runs, like Homebrew's rustup
+    // wrapper scripts, with only `RUSTUP_TOOLCHAIN` set, as when this Cargo
+    // is run directly instead of through the rustup proxy.
+    let sysroot = cargo_test_support::process("rustc")
+        .arg("--print=sysroot")
+        .exec_with_output()
+        .unwrap();
+    let real_rustc = PathBuf::from(std::str::from_utf8(&sysroot.stdout).unwrap().trim())
+        .join("bin")
+        .join("rustc")
+        .with_extension(std::env::consts::EXE_EXTENSION);
+    let compiler = project()
+        .at("compiler")
+        .file("Cargo.toml", &basic_manifest("compiler", "0.1.0"))
+        .file(
+            "src/main.rs",
+            &format!(
+                r#"
+                    fn main() {{
+                        let args: Vec<_> = std::env::args_os().skip(1).collect();
+                        let mut cmd = std::process::Command::new({real_rustc:?});
+                        cmd.args(&args);
+                        if args.len() == 1 && args[0] == "-vV" {{
+                            let out = cmd.output().unwrap();
+                            print!("{{}}", String::from_utf8(out.stdout).unwrap());
+                            println!("toolchain: {{}}", std::env::var("RUSTUP_TOOLCHAIN").unwrap());
+                            std::process::exit(out.status.code().unwrap());
+                        }}
+                        std::process::exit(cmd.status().unwrap().code().unwrap());
+                    }}
+                "#
+            ),
+        )
+        .build();
+    compiler.cargo("build").run();
+    let wrapper = compiler.bin("compiler");
+
+    Package::new("bar", "1.0.0")
+        .file("src/lib.rs", "pub fn bar() {}")
+        .publish();
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+            [package]
+            name = "foo"
+            version = "0.1.0"
+            edition = "2015"
+
+            [dependencies]
+            bar = "1.0"
+            "#,
+        )
+        .file("src/main.rs", "fn main() { bar::bar(); }")
+        .build();
+    let build = |toolchain: &str| {
+        let mut execs = fork_cargo(&p, "build");
+        execs
+            .env("RUSTC", &wrapper)
+            .env("RUSTUP_TOOLCHAIN", toolchain)
+            .env_remove("RUSTUP_HOME");
+        execs
+    };
+
+    build("test-a")
+        .with_stderr_data(str![[r#"
+[UPDATING] `dummy-registry` index
+[LOCKING] 1 package to highest compatible version
+[DOWNLOADING] crates ...
+[DOWNLOADED] bar v1.0.0 (registry `dummy-registry`)
+[COMPILING] bar v1.0.0
+[COMPILING] foo v0.1.0 ([ROOT]/foo)
+[FINISHED] `dev` profile [unoptimized + partial debuginfo] target(s) in [ELAPSED]s
+
+"#]])
+        .run();
+    build("test-a")
+        .with_stderr_data(str![[r#"
+[FINISHED] `dev` profile [unoptimized + partial debuginfo] target(s) in [ELAPSED]s
+
+"#]])
+        .run();
+    build("test-b")
+        .with_stderr_data(str![[r#"
+[COMPILING] bar v1.0.0
+[COMPILING] foo v0.1.0 ([ROOT]/foo)
+[FINISHED] `dev` profile [unoptimized + partial debuginfo] target(s) in [ELAPSED]s
+
+"#]])
+        .run();
+}

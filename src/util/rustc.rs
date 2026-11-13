@@ -363,11 +363,20 @@ fn rustc_fingerprint(
         gctx.get_env("RUSTUP_HOME"),
         gctx.get_env("RUSTUP_TOOLCHAIN"),
     ) {
-        (_, Ok(rustup_home), Ok(rustup_toolchain)) => {
+        // This Cargo is run directly with only `RUSTUP_TOOLCHAIN` pinned, and
+        // `rustc` may then be a proxy Cargo cannot see through, like
+        // Homebrew's rustup wrapper scripts. Without `RUSTUP_HOME`, use the
+        // default rustup home so a `rustc -vV` cached under another
+        // toolchain is not reused.
+        (_, rustup_home, Ok(rustup_toolchain)) => {
             debug!("adding rustup info to rustc fingerprint");
+            let rustup_home = match rustup_home {
+                Ok(rustup_home) => PathBuf::from(rustup_home),
+                Err(_) => home::rustup_home()?,
+            };
             rustup_toolchain.hash(&mut hasher);
             rustup_home.hash(&mut hasher);
-            let real_rustc = Path::new(&rustup_home)
+            let real_rustc = rustup_home
                 .join("toolchains")
                 .join(rustup_toolchain)
                 .join("bin")
