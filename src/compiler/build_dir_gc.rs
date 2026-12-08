@@ -475,6 +475,13 @@ impl Candidate {
 }
 
 /// Collects one workspace's build-dir, all its targets and profiles together.
+/// Whether a directory's name is a unit metadata hash, such as `fedcba9876543210`.
+fn is_unit_hash(dir: &Path) -> bool {
+    dir.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.len() == 16 && name.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 fn collect(
     root: &Path,
     live: &HashSet<PathBuf>,
@@ -498,8 +505,12 @@ fn collect(
             }
             let mut units = Vec::new();
             for unit in read_dirs(&pkg)? {
-                // Build scripts can also create native output directories here.
-                if !unit.join(LAST_USE_FILE).is_file() && !unit.join("fingerprint").is_dir() {
+                // Build scripts can also create native output directories here. A unit
+                // directory has Cargo metadata or a 16-hex-digit metadata hash as its name.
+                if !unit.join(LAST_USE_FILE).is_file()
+                    && !unit.join("fingerprint").is_dir()
+                    && !is_unit_hash(&unit)
+                {
                     continue;
                 }
                 let last_use =
