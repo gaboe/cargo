@@ -17,7 +17,7 @@ use super::RustdocFingerprint;
 use super::custom_build::{self, BuildDeps, BuildScriptOutputs, BuildScripts};
 use super::fingerprint::{Checksum, Fingerprint};
 use super::job_queue::JobQueue;
-use super::layout::Layout;
+use super::layout::{self, Layout};
 use super::lto::Lto;
 use super::unit_graph::UnitDep;
 use super::unused_deps::UnusedDepState;
@@ -25,6 +25,7 @@ use super::{BuildContext, Compilation, CompileKind, CompileMode, Executor, FileF
 use crate::compiler::compilation::{self, UnitOutput};
 use crate::compiler::locking::LockManager;
 use crate::compiler::{self, Unit, UserIntent, artifact};
+use crate::util::FileLock;
 use crate::util::cache_lock::CacheLockMode;
 use crate::util::errors::CargoResult;
 use crate::workspace::PackageId;
@@ -107,6 +108,10 @@ pub struct BuildRunner<'a, 'gctx> {
     /// The hashes of the unit outputs (not the individual objects) that were used
     /// during the build.
     pub object_storage_outputs: BTreeSet<String>,
+
+    /// Keeps other Cargos from building this checkout until the build ends.
+    /// Declared last so that it is released after every other lock.
+    _checkout_lock: Option<FileLock>,
 }
 
 impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
@@ -151,7 +156,16 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
             lock_manager: Arc::new(LockManager::new()),
             shared_units: None,
             object_storage_outputs: BTreeSet::new(),
+            _checkout_lock: None,
         })
+    }
+
+    /// Takes the checkout lock before the package cache lock and every
+    /// build-dir, shared-deps and unit lock: a Cargo that waits for the
+    /// checkout holds none of them. See [`layout::lock_checkout`].
+    fn lock_checkout(&mut self) -> CargoResult<()> {
+        self._checkout_lock = layout::lock_checkout(self.bcx.ws)?;
+        Ok(())
     }
 
     /// Dry-run the compilation without actually running it.
@@ -159,6 +173,7 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
     /// This is expected to collect information like the location of output artifacts.
     /// Please keep in sync with non-compilation part in [`BuildRunner::compile`].
     pub fn dry_run(mut self) -> CargoResult<Compilation<'gctx>> {
+        self.lock_checkout()?;
         let _lock = self
             .bcx
             .gctx
@@ -184,6 +199,7 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
     #[tracing::instrument(skip_all)]
     pub fn compile(mut self, exec: &Arc<dyn Executor>) -> CargoResult<Compilation<'gctx>> {
         let build_start = std::time::SystemTime::now();
+        self.lock_checkout()?;
         // A shared lock is held during the duration of the build since rustc
         // needs to read from the `src` cache, and we don't want other
         // commands modifying the `src` cache while it is running.
